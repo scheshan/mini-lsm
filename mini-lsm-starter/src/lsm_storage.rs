@@ -23,6 +23,7 @@ use std::sync::atomic::AtomicUsize;
 
 use anyhow::Result;
 use bytes::Bytes;
+use nom::number::complete::u8;
 use parking_lot::{Mutex, MutexGuard, RwLock};
 
 use crate::block::Block;
@@ -298,7 +299,25 @@ impl LsmStorageInner {
 
     /// Get a key from the storage. In day 7, this can be further optimized by using a bloom filter.
     pub fn get(&self, _key: &[u8]) -> Result<Option<Bytes>> {
-        unimplemented!()
+        let guard = self.state.read();
+
+        if let Some(b) = guard.memtable.get(_key) {
+            return Ok(self.extract_value(b))
+        }
+        for mem_table in guard.imm_memtables.iter() {
+            if let Some(b) = mem_table.get(_key) {
+                return Ok(self.extract_value(b))
+            }
+        }
+
+        Ok(None)
+    }
+
+    fn extract_value(&self, b: Bytes) -> Option<Bytes> {
+        match b.is_empty() {
+            true => None,
+            false => Some(b)
+        }
     }
 
     /// Write a batch of data into the storage. Implement in week 2 day 7.
@@ -308,12 +327,26 @@ impl LsmStorageInner {
 
     /// Put a key-value pair into the storage by writing into the current memtable.
     pub fn put(&self, _key: &[u8], _value: &[u8]) -> Result<()> {
-        unimplemented!()
+        let guard = self.state.read();
+        guard.memtable.put(_key, _value)?;
+        let size = guard.memtable.approximate_size();
+        drop(guard);
+
+        self.try_freeze(size)?;
+
+        Ok(())
     }
 
     /// Remove a key from the storage by writing an empty value.
     pub fn delete(&self, _key: &[u8]) -> Result<()> {
-        unimplemented!()
+        let guard = self.state.read();
+        guard.memtable.put(_key, "".as_bytes())?;
+        let size = guard.memtable.approximate_size();
+        drop(guard);
+
+        self.try_freeze(size)?;
+
+        Ok(())
     }
 
     pub(crate) fn path_of_sst_static(path: impl AsRef<Path>, id: usize) -> PathBuf {
@@ -338,7 +371,15 @@ impl LsmStorageInner {
 
     /// Force freeze the current memtable to an immutable memtable
     pub fn force_freeze_memtable(&self, _state_lock_observer: &MutexGuard<'_, ()>) -> Result<()> {
-        unimplemented!()
+        let new_memtable = MemTable::create(self.next_sst_id());
+
+        let mut guard = self.state.write();
+        let mut new_state = guard.as_ref().clone();
+        new_state.imm_memtables.insert(0, new_state.memtable.clone());
+        new_state.memtable = Arc::new(new_memtable);
+        *guard = Arc::new(new_state);
+
+        Ok(())
     }
 
     /// Force flush the earliest-created immutable memtable to disk
@@ -358,5 +399,19 @@ impl LsmStorageInner {
         _upper: Bound<&[u8]>,
     ) -> Result<FusedIterator<LsmIterator>> {
         unimplemented!()
+    }
+
+    fn try_freeze(&self, size: usize) -> Result<()> {
+        if size < self.options.target_sst_size {
+            return Ok(());
+        }
+
+        let guard = self.state_lock.lock();
+        let size = self.state.read().memtable.approximate_size();
+        if size < self.options.target_sst_size {
+            return Ok(())
+        }
+
+        self.force_freeze_memtable(&guard)
     }
 }
